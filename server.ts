@@ -6,6 +6,13 @@ import {
   decodeSolutionServer,
   GeminiApiError,
 } from "./server/geminiClient.ts";
+import {
+  fetchOpenRouterFreeModelsServer,
+  isServerOpenRouterKeyConfigured,
+  OpenRouterApiError,
+  runOpenRouterInferenceServer,
+} from "./server/openRouterClient.ts";
+import { DEFAULT_OPENROUTER_MODEL } from "./utils/openRouterShared.ts";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -90,6 +97,71 @@ async function startServer() {
       const status = toClientSafeStatus(rawStatus);
       const message = error?.message || "Internal server error during decoding.";
       console.error("Decode endpoint error:", error);
+      res.status(status).json({ error: message, upstreamStatus: rawStatus });
+    }
+  });
+
+  app.get("/api/openrouter/status", (_req: Request, res: Response) => {
+    res.json({
+      serverKeyConfigured: isServerOpenRouterKeyConfigured(),
+      defaultModel: DEFAULT_OPENROUTER_MODEL,
+    });
+  });
+
+  app.get("/api/openrouter/models", async (_req: Request, res: Response) => {
+    try {
+      const models = await fetchOpenRouterFreeModelsServer();
+      res.json({ models });
+    } catch {
+      res.json({ models: [] });
+    }
+  });
+
+  app.post("/api/openrouter/infer", async (req: Request, res: Response) => {
+    try {
+      const {
+        originalProblem,
+        mode = "DIRECT_MATH",
+        problemType = "DIRECT_MATH_PROOF",
+        insights,
+        vectorX,
+        spectral,
+        subsetDetails,
+        directFactorization,
+        model,
+        autoFallback = true,
+      } = req.body ?? {};
+
+      if (typeof originalProblem !== "string" || !originalProblem.trim()) {
+        res.status(400).json({ error: "نص المسألة مطلوب لإجراء الاستدلال." });
+        return;
+      }
+
+      const headerKey = typeof req.headers["x-openrouter-key"] === "string"
+        ? req.headers["x-openrouter-key"]
+        : undefined;
+
+      const result = await runOpenRouterInferenceServer({
+        promptParams: {
+          originalProblem,
+          mode,
+          problemType,
+          insights: insights ?? { concepts: [], variables: [], causality: "", objectiveFunction: "" },
+          vectorX: Array.isArray(vectorX) ? vectorX : [],
+          spectral,
+          subsetDetails,
+          directFactorization,
+        },
+        model,
+        autoFallback,
+        clientApiKey: headerKey,
+      });
+
+      res.json(result);
+    } catch (error: any) {
+      const rawStatus = error instanceof OpenRouterApiError ? error.status : 500;
+      const status = toClientSafeStatus(rawStatus);
+      const message = error?.message || "حدث خطأ أثناء الاتصال بـ OpenRouter.";
       res.status(status).json({ error: message, upstreamStatus: rawStatus });
     }
   });
