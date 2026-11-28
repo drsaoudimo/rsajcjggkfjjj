@@ -1,13 +1,26 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { A1 } from './constants';
 import { MatrixVisualizer } from './components/MatrixVisualizer';
 import { QuantumLoader } from './components/QuantumLoader';
 import { LatticeVisualizer } from './components/LatticeVisualizer';
 import { FormattedArticle } from './components/FormattedArticle';
 import { FactorizationAcceleratorLab } from './components/FactorizationAcceleratorLab';
-import { encodeProblemToVector, decodeSolution } from './services/geminiService';
+import { OpenRouterModelSelector } from './components/OpenRouterModelSelector';
 import { solveQuantumSystem } from './services/solverService';
-import { AppState, SolverResult } from './types';
+import {
+  checkServerOpenRouterStatus,
+  fetchAllOpenRouterFreeModels,
+  getStoredAutoFailover,
+  getStoredOpenRouterKey,
+  getStoredSelectedModel,
+  inferWithOpenRouter,
+  setStoredAutoFailover,
+  setStoredOpenRouterKey,
+  setStoredSelectedModel,
+} from './services/openRouterService';
+import { analyzeProblemLocally } from './utils/localProblemAnalyzer';
+import { CURATED_FREE_MODELS } from './utils/openRouterShared';
+import { AppState, OpenRouterFreeModel, SolverResult } from './types';
 import { ResponsiveContainer, BarChart, Bar, Cell, Tooltip, XAxis, YAxis } from 'recharts';
 
 const App: React.FC = () => {
@@ -17,38 +30,100 @@ const App: React.FC = () => {
   const [result, setResult] = useState<SolverResult | null>(null);
   const [activeTab, setActiveTab] = useState<'paper' | 'math'>('paper');
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [copiedCanonical, setCopiedCanonical] = useState(false);
   const [copiedReport, setCopiedReport] = useState(false);
+  const [showExplanation, setShowExplanation] = useState(true);
+  const [showReasoningTrace, setShowReasoningTrace] = useState(false);
+
+  // OpenRouter Free Models & Connection State
+  const [freeModels, setFreeModels] = useState<OpenRouterFreeModel[]>([...CURATED_FREE_MODELS]);
+  const [isLiveCatalog, setIsLiveCatalog] = useState(false);
+  const [loadingModels, setLoadingModels] = useState(false);
+  const [selectedModelId, setSelectedModelId] = useState<string>(() => getStoredSelectedModel());
+  const [autoFailover, setAutoFailover] = useState<boolean>(() => getStoredAutoFailover());
+  const [openRouterKey, setOpenRouterKey] = useState<string>(() => getStoredOpenRouterKey());
+  const [serverKeyConfigured, setServerKeyConfigured] = useState(false);
+
+  const loadModelsCatalog = async (forceRefresh = false) => {
+    setLoadingModels(true);
+    try {
+      const [catalog, status] = await Promise.all([
+        fetchAllOpenRouterFreeModels(forceRefresh),
+        checkServerOpenRouterStatus(),
+      ]);
+      setFreeModels(catalog.models);
+      setIsLiveCatalog(catalog.isLiveCatalog);
+      setServerKeyConfigured(status.serverKeyConfigured);
+    } finally {
+      setLoadingModels(false);
+    }
+  };
+
+  useEffect(() => {
+    void loadModelsCatalog(false);
+  }, []);
+
+  const handleSelectModel = (modelId: string) => {
+    setSelectedModelId(modelId);
+    setStoredSelectedModel(modelId);
+  };
+
+  const handleChangeApiKey = (key: string) => {
+    setOpenRouterKey(key);
+    setStoredOpenRouterKey(key);
+  };
+
+  const handleToggleAutoFailover = (enabled: boolean) => {
+    setAutoFailover(enabled);
+    setStoredAutoFailover(enabled);
+  };
 
   const handleSolve = async () => {
     if (!input.trim()) return;
     setResult(null);
     setErrorMessage(null);
     setActiveTab('paper');
+    setShowReasoningTrace(false);
     setState(AppState.ENCODING);
 
     try {
-      const { vector: bVector, insights } = await encodeProblemToVector(input);
+      // Step 1 (< 1 ms): Deterministic local structural analysis (eliminates redundant first LLM call!)
+      const { vector: bVector, insights } = analyzeProblemLocally(input);
 
+      // Step 2: Execute verified mathematical / Wasm SIMD / matrix calculations locally
       setState(AppState.CALCULATING);
       const solverOutput = await solveQuantumSystem(bVector, input, insights);
 
+      // Step 3: Single-pass high-efficiency OpenRouter inference with strict Canonical vs Explanation split
       setState(AppState.DECODING);
-      const { summary, article } = await decodeSolution(
-        input,
-        solverOutput.vectorX,
-        bVector,
-        insights,
-        solverOutput.spectral,
-        solverOutput.subsetDetails,
-        solverOutput.mode,
-        solverOutput.problemType,
-        solverOutput.directFactorization
-      );
+      const orResponse = await inferWithOpenRouter({
+        promptParams: {
+          originalProblem: input,
+          mode: solverOutput.mode,
+          problemType: solverOutput.problemType,
+          insights,
+          vectorX: solverOutput.vectorX,
+          spectral: solverOutput.spectral,
+          subsetDetails: solverOutput.subsetDetails,
+          directFactorization: solverOutput.directFactorization,
+        },
+        model: selectedModelId,
+        autoFallback: autoFailover,
+        userApiKey: openRouterKey,
+        serverKeyConfigured,
+      });
 
       setResult({
         ...solverOutput,
-        solutionText: summary,
-        scientificArticle: article,
+        solutionText: orResponse.summary,
+        canonicalAnswer: orResponse.canonicalAnswer,
+        explanationText: orResponse.explanation,
+        reasoningTrace: orResponse.reasoningTrace,
+        modelUsed: orResponse.modelUsed,
+        inferenceLatencyMs: orResponse.latencyMs,
+        scientificArticle: orResponse.explanation
+          ? `${orResponse.canonicalAnswer}\n\n---\n\n${orResponse.explanation}`
+          : orResponse.canonicalAnswer,
       });
 
       setState(AppState.COMPLETED);
@@ -59,10 +134,24 @@ const App: React.FC = () => {
     }
   };
 
+  const handleCopyCanonical = async () => {
+    if (!result) return;
+    try {
+      await navigator.clipboard.writeText(result.canonicalAnswer || result.solutionText);
+      setCopiedCanonical(true);
+      setTimeout(() => setCopiedCanonical(false), 1800);
+    } catch {
+      // ignore clipboard errors
+    }
+  };
+
   const handleCopyReport = async () => {
     if (!result) return;
     try {
-      await navigator.clipboard.writeText(`${result.solutionText}\n\n${result.scientificArticle}`);
+      const fullText = result.explanationText
+        ? `الإجابة النموذجية:\n${result.canonicalAnswer || result.solutionText}\n\nالشرح التفصيلي:\n${result.explanationText}`
+        : result.canonicalAnswer || result.scientificArticle;
+      await navigator.clipboard.writeText(fullText);
       setCopiedReport(true);
       setTimeout(() => setCopiedReport(false), 1800);
     } catch {
@@ -92,7 +181,7 @@ const App: React.FC = () => {
                 محرك التحليل والنمذجة المصفوفية الفائق
               </h1>
               <p className="text-[10px] font-mono text-cyan-500/80 uppercase tracking-widest">
-                Wasm v128 SIMD · SIQS/HGS · Montgomery ECM · HGS-A1 v1.5
+                Wasm v128 SIMD · SIQS/HGS · OpenRouter Free Models
               </p>
             </div>
           </div>
@@ -132,7 +221,7 @@ const App: React.FC = () => {
                     activeTab === 'paper' ? 'bg-indigo-600 text-white shadow-lg' : 'text-slate-400 hover:text-slate-200'
                   }`}
                 >
-                  التقرير العلمي
+                  الإجابة النموذجية والشرح
                 </button>
                 <button
                   onClick={() => setActiveTab('math')}
@@ -161,26 +250,41 @@ const App: React.FC = () => {
       ) : (
       <main className="max-w-7xl mx-auto px-6 py-10 grid grid-cols-1 lg:grid-cols-12 gap-10">
         {/* Input Control Panel */}
-        <div className="lg:col-span-4 space-y-8">
-          <section className="bg-slate-900/40 border border-slate-800 p-8 rounded-2xl backdrop-blur-md shadow-2xl relative overflow-hidden group">
+        <div className="lg:col-span-4 space-y-6">
+          {/* OpenRouter Free Model Selector & API Key Bar */}
+          <OpenRouterModelSelector
+            models={freeModels}
+            isLiveCatalog={isLiveCatalog}
+            loadingModels={loadingModels}
+            selectedModelId={selectedModelId}
+            onSelectModel={handleSelectModel}
+            onRefreshModels={() => void loadModelsCatalog(true)}
+            autoFailover={autoFailover}
+            onToggleAutoFailover={handleToggleAutoFailover}
+            apiKey={openRouterKey}
+            onChangeApiKey={handleChangeApiKey}
+            serverKeyConfigured={serverKeyConfigured}
+          />
+
+          <section className="bg-slate-900/40 border border-slate-800 p-7 rounded-2xl backdrop-blur-md shadow-2xl relative overflow-hidden group">
             <div className="absolute top-0 right-0 w-32 h-32 bg-cyan-500/5 blur-[80px] pointer-events-none" />
-            <h2 className="text-xl font-black mb-6 flex items-center gap-3 text-white">
-              <span className="text-cyan-500">01.</span> تحديد المسألة
+            <h2 className="text-xl font-black mb-4 flex items-center gap-3 text-white">
+              <span className="text-cyan-500">01.</span> السؤال أو المسألة العلمية
             </h2>
             <textarea
-              className="w-full bg-black/60 border border-slate-700/50 rounded-xl p-5 text-sm leading-relaxed text-slate-100 focus:border-cyan-500/50 outline-none transition-all resize-y min-h-48 shadow-inner"
-              placeholder="اطرح مسألة رياضية مباشرة (مثل تحليل الأعداد والتصادمات التربيعية)، أو مسألة فيزيائية أو مصفوفية..."
+              className="w-full bg-black/60 border border-slate-700/50 rounded-xl p-5 text-sm leading-relaxed text-slate-100 focus:border-cyan-500/50 outline-none transition-all resize-y min-h-44 shadow-inner"
+              placeholder="اكتب سؤالك الرياضي أو العلمي بدقة... ستحصل على إجابة نموذجية متقيدة حرفياً بالسؤال، متبوعة بقسم مستقل للشرح التفصيلي."
               value={input}
               onChange={(e) => setInput(e.target.value)}
             />
             <button
               onClick={handleSolve}
               disabled={state !== AppState.IDLE && state !== AppState.COMPLETED && state !== AppState.ERROR}
-              className="w-full mt-6 py-4 bg-white text-black hover:bg-slate-200 disabled:opacity-50 rounded-xl font-black text-sm uppercase tracking-widest transition-all transform active:scale-95 shadow-[0_10px_30px_rgba(255,255,255,0.1)]"
+              className="w-full mt-5 py-4 bg-gradient-to-l from-cyan-500 to-indigo-600 hover:from-cyan-400 hover:to-indigo-500 text-white disabled:opacity-50 rounded-xl font-black text-sm uppercase tracking-wider transition-all transform active:scale-95 shadow-[0_10px_30px_rgba(6,182,212,0.2)]"
             >
               {state === AppState.IDLE || state === AppState.COMPLETED || state === AppState.ERROR
-                ? 'بدء الاستدلال والحل المباشر'
-                : 'جاري التنفيذ والتحليل...'}
+                ? 'بدء الاستدلال النموذجي عبر OpenRouter'
+                : 'جاري الحساب والاستدلال...'}
             </button>
           </section>
 
@@ -219,31 +323,19 @@ const App: React.FC = () => {
                     </span>
                   </div>
                   <div className="space-y-2 text-xs font-mono" dir="ltr">
-                    <div className="flex justify-between text-slate-300">
-                      <span className="text-slate-500">N =</span>
-                      <span className="text-white font-bold">{df.primaryN}</span>
+                    <div className="flex justify-between text-slate-300 gap-2">
+                      <span className="text-slate-500 shrink-0">N =</span>
+                      <span className="text-white font-bold break-all text-right">{df.primaryN}</span>
                     </div>
-                    <div className="flex justify-between text-slate-300">
-                      <span className="text-slate-500">p × q =</span>
-                      <span className="text-emerald-300 font-bold">
+                    <div className="flex justify-between text-slate-300 gap-2">
+                      <span className="text-slate-500 shrink-0">p × q =</span>
+                      <span className="text-emerald-300 font-bold break-all text-right">
                         {df.primaryGuided.p} × {df.primaryGuided.q}
                       </span>
                     </div>
-                    <div className="flex justify-between text-slate-300">
-                      <span className="text-slate-500">(a, b, k) =</span>
-                      <span className="text-cyan-300">
-                        ({df.primaryGuided.a}, {df.primaryGuided.b}, k={df.primaryGuided.k})
-                      </span>
-                    </div>
-                    <div className="flex justify-between text-slate-300">
-                      <span className="text-slate-500">gcd(a-b, N) =</span>
-                      <span className="text-white">{df.primaryGuided.gcdValue}</span>
-                    </div>
-                    <div className="flex justify-between text-slate-300">
-                      <span className="text-slate-500">Filter Survival =</span>
-                      <span className="text-indigo-300">
-                        {(df.theoreticalSurvivalRate * 100).toFixed(2)}%
-                      </span>
+                    <div className="flex justify-between text-slate-300 gap-2">
+                      <span className="text-slate-500 shrink-0">gcd(a-b, N) =</span>
+                      <span className="text-white break-all text-right">{df.primaryGuided.gcdValue}</span>
                     </div>
                   </div>
                 </div>
@@ -261,11 +353,15 @@ const App: React.FC = () => {
         <div className="lg:col-span-8 space-y-8">
           <div className="min-h-[700px] bg-slate-900/20 border border-slate-800/50 rounded-3xl p-6 sm:p-10 flex flex-col relative overflow-hidden">
             {state === AppState.IDLE && (
-              <div className="flex-1 flex flex-col items-center justify-center text-slate-700 text-center max-w-md mx-auto">
-                <div className="text-8xl mb-8 font-black opacity-5 select-none">MATRIX</div>
-                <h3 className="text-xl font-bold text-slate-400 mb-2">في انتظار المدخلات</h3>
-                <p className="text-sm leading-relaxed text-slate-500">
-                  أدخل مسألة رياضية أو خوارزمية (مثل تحليل الأعداد والتصادمات التربيعية بـ BigInt) للحصول على حل مباشر مُحقق وبرهان مفصل، أو مسألة مفتوحة لنمذجتها مصفوفياً.
+              <div className="flex-1 flex flex-col items-center justify-center text-slate-700 text-center max-w-lg mx-auto">
+                <div className="text-7xl mb-6 font-black opacity-10 select-none font-mono" dir="ltr">
+                  OPENROUTER
+                </div>
+                <h3 className="text-xl font-bold text-slate-300 mb-3">
+                  نظام الاستدلال النموذجي المتقيد بالسؤال
+                </h3>
+                <p className="text-sm leading-relaxed text-slate-400">
+                  اختر أي نموذج مجاني من نماذج <span className="text-cyan-400 font-mono">OpenRouter.ai</span>، ثم اطرح مسألتك لتحصل على <strong>إجابة نموذجية محكمة متقيدة حرفياً بالسؤال</strong>، مع <strong>قسم مستقل مخصص للشرح التفصيلي والبرهان</strong>.
                 </p>
               </div>
             )}
@@ -275,63 +371,144 @@ const App: React.FC = () => {
                 <QuantumLoader
                   text={
                     state === AppState.ENCODING
-                      ? 'تصنيف المسألة واستخراج المعطيات الرياضية الأصلية...'
+                      ? 'تحليل بنية السؤال واستخلاص القيود الرياضية محلياً...'
                       : state === AppState.CALCULATING
-                      ? 'تنفيذ الحسابات الحتمية الدقيقة والتحقق من النتائج...'
-                      : state === AppState.CORRECTING
-                      ? 'تجميع القياسات والمقارنات الخوارزمية...'
-                      : 'صياغة الإجابة العلمية المنسقة والبراهين...'
+                      ? 'تنفيذ الحسابات الحتمية الدقيقة عبر محرك Wasm SIMD...'
+                      : `صياغة الإجابة النموذجية والشرح عبر ${selectedModelId}...`
                   }
                 />
               </div>
             )}
 
             {state === AppState.COMPLETED && result && (
-              <div className="flex-1 flex flex-col gap-8 z-10 animate-fade-in">
+              <div className="flex-1 flex flex-col gap-6 z-10 animate-fade-in">
                 {activeTab === 'paper' ? (
-                  /* Formatted Scientific Report / Direct Answer View */
-                  <div className="bg-white/[0.02] p-6 sm:p-10 rounded-3xl border border-white/5 shadow-2xl space-y-8">
-                    <div className="space-y-4 border-b border-white/10 pb-8">
-                      <div className="flex flex-wrap items-center justify-between gap-3">
-                        <span
-                          dir="ltr"
-                          className="px-2.5 py-1 rounded-md bg-cyan-500/10 border border-cyan-500/20 text-[10px] font-mono text-cyan-400 uppercase tracking-widest"
-                        >
-                          {result.mode === 'DIRECT_FACTORIZATION'
-                            ? 'Direct BigInt Execution'
-                            : result.mode === 'DIRECT_MATH'
-                            ? 'Direct Mathematical Proof'
-                            : 'A-guided Matrix Inference'}
+                  <>
+                    {/* Top Metadata & Action Bar */}
+                    <div className="flex flex-wrap items-center justify-between gap-3 bg-slate-900/60 border border-slate-800 rounded-2xl px-5 py-3.5">
+                      <div className="flex flex-wrap items-center gap-2.5" dir="ltr">
+                        <span className="px-2.5 py-1 rounded-md bg-emerald-500/15 border border-emerald-500/30 text-[11px] font-mono text-emerald-300 font-bold">
+                          {result.modelUsed || selectedModelId}
                         </span>
+                        {typeof result.inferenceLatencyMs === 'number' && (
+                          <span className="px-2 py-1 rounded-md bg-slate-800 text-[11px] font-mono text-cyan-300">
+                            {(result.inferenceLatencyMs / 1000).toFixed(2)}s
+                          </span>
+                        )}
+                        <span className="px-2 py-1 rounded-md bg-indigo-500/10 border border-indigo-500/25 text-[10px] font-mono text-indigo-300">
+                          {result.problemType}
+                        </span>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={handleCopyCanonical}
+                          className="px-3 py-1.5 rounded-lg bg-emerald-600/20 hover:bg-emerald-600/35 border border-emerald-500/40 text-xs text-emerald-200 font-bold transition-colors"
+                        >
+                          {copiedCanonical ? '✓ تم نسخ الإجابة النموذجية' : 'نسخ الإجابة النموذجية'}
+                        </button>
                         <button
                           type="button"
                           onClick={handleCopyReport}
-                          className="px-3 py-1.5 rounded-lg bg-slate-800/80 hover:bg-slate-700 border border-slate-700 text-xs text-slate-200 transition-colors"
+                          className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs text-slate-200 transition-colors"
                         >
-                          {copiedReport ? 'تم نسخ التقرير' : 'نسخ التقرير'}
+                          {copiedReport ? '✓ تم نسخ الكل' : 'نسخ مع الشرح'}
                         </button>
                       </div>
+                    </div>
 
-                      <h2 className="text-xl sm:text-2xl font-black text-white leading-relaxed">
-                        {result.solutionText}
-                      </h2>
-
-                      <div className="flex flex-wrap gap-4 sm:gap-6 text-[11px] font-mono text-cyan-400/90 uppercase tracking-wider" dir="ltr">
-                        <span>Confidence: {(result.confidence * 100).toFixed(1)}%</span>
-                        <span>Task: {result.problemType}</span>
-                        {df && <span>Verified: {df.primaryGuided.p} × {df.primaryGuided.q}</span>}
+                    {/* SECTION 1: Strict Canonical Answer Card (الإجابة النموذجية المتقيدة بالسؤال) */}
+                    <section className="bg-gradient-to-b from-emerald-950/20 to-slate-950/60 p-6 sm:p-8 rounded-3xl border border-emerald-500/35 shadow-[0_0_40px_rgba(16,185,129,0.07)] space-y-5">
+                      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-emerald-500/20 pb-4">
+                        <div className="flex items-center gap-2.5">
+                          <span className="w-7 h-7 rounded-lg bg-emerald-500/20 border border-emerald-500/40 flex items-center justify-center text-emerald-300 text-sm font-black">
+                            ✓
+                          </span>
+                          <div>
+                            <h2 className="text-base sm:text-lg font-black text-white">
+                              الإجابة النموذجية المعتمدة
+                            </h2>
+                            <p className="text-[11px] text-emerald-400/80">
+                              إجابة مباشرة ومحكمة متقيدة بحدود السؤال ومطالبه دون حشو أو استطراد
+                            </p>
+                          </div>
+                        </div>
+                        <span className="px-2.5 py-1 rounded-full bg-emerald-500/15 text-emerald-300 text-[10px] font-mono uppercase tracking-wider" dir="ltr">
+                          STRICT CANONICAL ANSWER
+                        </span>
                       </div>
-                    </div>
 
-                    <div className="max-w-none">
-                      <FormattedArticle content={result.scientificArticle} />
-                    </div>
+                      {/* Concise Headline Summary */}
+                      {result.solutionText && (
+                        <div className="bg-black/40 border-r-4 border-emerald-400 rounded-xl px-4 py-3 text-sm sm:text-base font-bold text-emerald-100 leading-relaxed">
+                          {result.solutionText}
+                        </div>
+                      )}
 
-                    <div className="pt-8 border-t border-white/10 flex justify-between items-center text-[10px] text-slate-500 font-mono">
-                      <span>Direct Mathematical & Matrix Inference Engine</span>
-                      <span>{new Date().toLocaleDateString('ar-SA')}</span>
-                    </div>
-                  </div>
+                      {/* Canonical Body */}
+                      <div className="max-w-none">
+                        <FormattedArticle content={result.canonicalAnswer || result.scientificArticle} />
+                      </div>
+                    </section>
+
+                    {/* SECTION 2: Dedicated Explanation Card (قسم الشرح التفصيلي والمنهجي) */}
+                    {result.explanationText && result.explanationText.trim().length > 0 && (
+                      <section className="bg-slate-900/40 border border-cyan-500/25 rounded-3xl overflow-hidden shadow-xl">
+                        <button
+                          type="button"
+                          onClick={() => setShowExplanation((v) => !v)}
+                          className="w-full px-6 sm:px-8 py-5 flex items-center justify-between gap-4 bg-cyan-950/20 hover:bg-cyan-950/30 border-b border-cyan-500/15 transition-colors text-right"
+                        >
+                          <div className="flex items-center gap-3">
+                            <span className="w-7 h-7 rounded-lg bg-cyan-500/20 border border-cyan-500/40 flex items-center justify-center text-cyan-300 text-sm">
+                              📘
+                            </span>
+                            <div>
+                              <h3 className="text-base font-black text-white">
+                                قسم الشرح التفصيلي والبرهان المنهجي
+                              </h3>
+                              <p className="text-[11px] text-slate-400">
+                                قسم مستقل مخصص لتوضيح خطوات الحل، البراهين، التحقق الرياضي، والأمثلة الداعمة
+                              </p>
+                            </div>
+                          </div>
+                          <span className="shrink-0 px-3 py-1 rounded-lg bg-slate-800 text-cyan-300 text-xs font-bold">
+                            {showExplanation ? 'طي الشرح ▲' : 'إظهار الشرح ▼'}
+                          </span>
+                        </button>
+
+                        {showExplanation && (
+                          <div className="p-6 sm:p-8 max-w-none animate-fade-in">
+                            <FormattedArticle content={result.explanationText} />
+                          </div>
+                        )}
+                      </section>
+                    )}
+
+                    {/* Optional SECTION 3: Reasoning Model Internal Trace (<think>) */}
+                    {result.reasoningTrace && (
+                      <section className="bg-slate-950/60 border border-slate-800 rounded-2xl overflow-hidden">
+                        <button
+                          type="button"
+                          onClick={() => setShowReasoningTrace((v) => !v)}
+                          className="w-full px-5 py-3.5 flex items-center justify-between text-right hover:bg-slate-900/60 transition-colors"
+                        >
+                          <span className="text-xs font-bold text-slate-400">
+                            🧩 مسودة التفكير الداخلي للنموذج (<span className="font-mono">Reasoning Trace</span>)
+                          </span>
+                          <span className="text-[11px] text-indigo-400 font-bold">
+                            {showReasoningTrace ? 'إخفاء ▲' : 'عرض مسار التفكير ▼'}
+                          </span>
+                        </button>
+                        {showReasoningTrace && (
+                          <pre className="px-5 py-4 border-t border-slate-800 text-xs text-slate-400 whitespace-pre-wrap leading-relaxed font-sans max-h-96 overflow-y-auto">
+                            {result.reasoningTrace}
+                          </pre>
+                        )}
+                      </section>
+                    )}
+                  </>
                 ) : result.mode === 'DIRECT_FACTORIZATION' && df ? (
                   /* Direct Factorization Execution & Benchmarks Tab */
                   <div className="space-y-8 animate-fade-in">
@@ -668,15 +845,15 @@ const App: React.FC = () => {
             {state === AppState.ERROR && (
               <div className="flex-1 flex flex-col items-center justify-center text-red-400">
                 <div className="text-5xl mb-4">⚠️</div>
-                <p className="font-bold">فشل النظام في التقارب نحو حالة مستقرة.</p>
-                <p className="text-xs opacity-60 mt-2 text-center max-w-md">
-                  {errorMessage || 'Matrix Singular or Ill-Conditioned.'}
+                <p className="font-bold">تعذر إتمام عملية الاستدلال.</p>
+                <p className="text-xs opacity-80 mt-2 text-center max-w-md leading-relaxed">
+                  {errorMessage || 'يرجى التحقق من مفتاح OpenRouter API أو اختيار نموذج مجاني آخر.'}
                 </p>
                 <button
                   onClick={() => setState(AppState.IDLE)}
                   className="mt-8 px-6 py-2 bg-red-500/10 border border-red-500/30 rounded-lg text-xs hover:bg-red-500/20 transition-all"
                 >
-                  إعادة تهيئة المحرك
+                  المحاولة مجدداً
                 </button>
               </div>
             )}

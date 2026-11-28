@@ -1,4 +1,4 @@
-import type { DirectFactorizationReport } from './utils/factorizationSolvers';
+import type { DirectFactorizationReport, MasterFactorizationReport } from './utils/factorizationSolvers';
 
 export type Matrix = number[][];
 
@@ -11,6 +11,19 @@ export type ProblemType =
   | 'LINEAR_MATRIX'
   | 'DIRECT_MATH_PROOF';
 
+export type FreeModelCategory = 'router' | 'reasoning' | 'math_code' | 'general';
+
+export interface OpenRouterFreeModel {
+  id: string;
+  name: string;
+  provider: string;
+  contextLength: number;
+  category: FreeModelCategory;
+  badgeAr: string;
+  descriptionAr: string;
+  isCurated?: boolean;
+}
+
 export interface ProcessingStep {
   id: string;
   label: string;
@@ -20,7 +33,7 @@ export interface ProcessingStep {
 
 export interface InferenceMetrics {
   integrity: number;   // نسبة نزاهة الاستدلال (0-100)
-  consistency: number; // الاتساق (0-1)
+  consistency: number; // الاتساق (0-100)
   mass: number;        // كتلة الحجة (0-100)
   convergence: number; // التقارب (0-100)
 }
@@ -48,19 +61,27 @@ export interface ModelingInsights {
   problemType?: ProblemType;
   extractedN?: string | null;
   requiresMatrixInference?: boolean;
+  subQuestionsCount?: number;
+  asksForCode?: boolean;
+  asksForProof?: boolean;
 }
 
 export interface SolverResult {
   mode: 'DIRECT_FACTORIZATION' | 'DIRECT_MATH' | 'MATRIX';
   problemType: ProblemType;
-  solutionText: string; 
-  scientificArticle: string; 
+  solutionText: string;
+  canonicalAnswer?: string;
+  explanationText?: string;
+  reasoningTrace?: string;
+  modelUsed?: string;
+  inferenceLatencyMs?: number;
+  scientificArticle: string;
   confidence: number;
-  vectorX: number[]; 
-  vectorB: number[]; 
+  vectorX: number[];
+  vectorB: number[];
   correctionDelta: number;
-  integralityGap: number; 
-  metrics: InferenceMetrics; 
+  integralityGap: number;
+  metrics: InferenceMetrics;
   spectral: SpectralAnalysisResult;
   lll: LLLResult;
   modelingInsights: ModelingInsights;
@@ -72,6 +93,7 @@ export interface SolverResult {
     status: 'SAT' | 'UNSAT' | 'APPROX';
   };
   directFactorization?: DirectFactorizationReport;
+  masterFactorization?: MasterFactorizationReport;
 }
 
 export enum AppState {
