@@ -4,12 +4,14 @@ import { MatrixVisualizer } from './components/MatrixVisualizer';
 import { QuantumLoader } from './components/QuantumLoader';
 import { LatticeVisualizer } from './components/LatticeVisualizer';
 import { FormattedArticle } from './components/FormattedArticle';
+import { FactorizationAcceleratorLab } from './components/FactorizationAcceleratorLab';
 import { encodeProblemToVector, decodeSolution } from './services/geminiService';
 import { solveQuantumSystem } from './services/solverService';
 import { AppState, SolverResult } from './types';
 import { ResponsiveContainer, BarChart, Bar, Cell, Tooltip, XAxis, YAxis } from 'recharts';
 
 const App: React.FC = () => {
+  const [workspaceMode, setWorkspaceMode] = useState<'accelerator' | 'inference'>('accelerator');
   const [input, setInput] = useState('');
   const [state, setState] = useState<AppState>(AppState.IDLE);
   const [result, setResult] = useState<SolverResult | null>(null);
@@ -29,11 +31,6 @@ const App: React.FC = () => {
 
       setState(AppState.CALCULATING);
       const solverOutput = await solveQuantumSystem(bVector, input, insights);
-
-      await new Promise((r) => setTimeout(r, 400));
-
-      setState(AppState.CORRECTING);
-      await new Promise((r) => setTimeout(r, 250));
 
       setState(AppState.DECODING);
       const { summary, article } = await decodeSolution(
@@ -85,22 +82,49 @@ const App: React.FC = () => {
     <div className="min-h-screen bg-[#050508] text-slate-200 font-sans selection:bg-cyan-500/30 matrix-bg pb-20" dir="rtl">
       {/* Header */}
       <header className="border-b border-slate-800 bg-[#050508]/80 backdrop-blur-xl sticky top-0 z-50">
-        <div className="max-w-7xl mx-auto px-6 h-20 flex items-center justify-between">
+        <div className="max-w-7xl mx-auto px-6 min-h-20 py-3 flex flex-wrap items-center justify-between gap-4">
           <div className="flex items-center gap-4">
             <div className="w-10 h-10 rounded-lg bg-gradient-to-br from-cyan-500 to-indigo-600 flex items-center justify-center shadow-[0_0_20px_rgba(6,182,212,0.4)]">
               <span className="font-black text-white text-xl">M</span>
             </div>
             <div>
               <h1 className="text-2xl font-black tracking-tight bg-clip-text text-transparent bg-gradient-to-l from-white to-slate-400">
-                محرك النمذجة المصفوفي
+                محرك التحليل والنمذجة المصفوفية الفائق
               </h1>
               <p className="text-[10px] font-mono text-cyan-500/80 uppercase tracking-widest">
-                Direct Mathematical & Matrix Inference Engine
+                Wasm v128 SIMD · SIQS/HGS · Montgomery ECM · HGS-A1 v1.5
               </p>
             </div>
           </div>
-          <div className="flex items-center gap-4">
-            {state === AppState.COMPLETED && (
+
+          <div className="flex flex-wrap items-center gap-3">
+            {/* Top-Level Workspace Switch */}
+            <div className="flex bg-slate-900/90 p-1 rounded-xl border border-slate-800">
+              <button
+                type="button"
+                onClick={() => setWorkspaceMode('accelerator')}
+                className={`px-3.5 py-1.5 text-xs font-bold rounded-lg transition-all ${
+                  workspaceMode === 'accelerator'
+                    ? 'bg-cyan-600 text-white shadow-lg'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                ⚡ مختبر التسريع الفائق
+              </button>
+              <button
+                type="button"
+                onClick={() => setWorkspaceMode('inference')}
+                className={`px-3.5 py-1.5 text-xs font-bold rounded-lg transition-all ${
+                  workspaceMode === 'inference'
+                    ? 'bg-indigo-600 text-white shadow-lg'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                🧠 الاستدلال والنمذجة العلمية
+              </button>
+            </div>
+
+            {workspaceMode === 'inference' && state === AppState.COMPLETED && (
               <div className="flex bg-slate-900 p-1 rounded-lg border border-slate-800">
                 <button
                   onClick={() => setActiveTab('paper')}
@@ -125,6 +149,16 @@ const App: React.FC = () => {
         </div>
       </header>
 
+      {workspaceMode === 'accelerator' ? (
+        <main className="max-w-7xl mx-auto px-6 py-10">
+          <FactorizationAcceleratorLab
+            onSendToScientificReport={(nStr) => {
+              setInput(`قم بتحليل العدد الصحيح المركب N = ${nStr} وإيجاد عوامله الأولية ومقارنة خوارزميات التحليل رياضياً.`);
+              setWorkspaceMode('inference');
+            }}
+          />
+        </main>
+      ) : (
       <main className="max-w-7xl mx-auto px-6 py-10 grid grid-cols-1 lg:grid-cols-12 gap-10">
         {/* Input Control Panel */}
         <div className="lg:col-span-4 space-y-8">
@@ -649,6 +683,7 @@ const App: React.FC = () => {
           </div>
         </div>
       </main>
+      )}
     </div>
   );
 };
